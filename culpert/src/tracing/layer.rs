@@ -1,7 +1,8 @@
 //! [`CulpertLayer`] — `tracing_subscriber::Layer` that snapshots span
-//! metadata at creation time.
+//! metadata at creation time and marks spans closed on close so active
+//! spans survive snapshots while closed spans are evicted cleanly.
 
-use super::shared::Shared;
+use super::shared::{Shared, TracingSpanEntry};
 use crate::{SpanId, SpanMetadata};
 use ::tracing::span::{Attributes, Id};
 use ::tracing_subscriber::layer::Context;
@@ -30,17 +31,13 @@ where
     S: ::tracing::Subscriber + for<'a> LookupSpan<'a>,
 {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
-        // tracing::span::Id is documented to be non-zero, but defend.
+        let _reentry = crate::sampler::enter_reentry_zone();
         let Some(span_id): Option<SpanId> = NonZeroU64::new(id.into_u64()) else {
             return;
         };
 
         let name = attrs.metadata().name().to_string();
 
-        // Parent: tracing's explicit parent (if `span!(parent: ..., ...)`) or
-        // the implicit current span. tracing_subscriber's Context exposes
-        // `lookup_current()` for the latter; we fall back to it when no
-        // explicit parent is given on the Attributes.
         let parent: Option<SpanId> = attrs
             .parent()
             .and_then(|p| NonZeroU64::new(p.into_u64()))
@@ -50,8 +47,22 @@ where
             });
 
         let mut by_id = self.shared.metadata.write();
-        by_id
-            .entry(span_id)
-            .or_insert(SpanMetadata { name, parent });
+        by_id.insert(
+            span_id,
+            TracingSpanEntry {
+                meta: SpanMetadata { name, parent },
+                closed: false,
+            },
+        );
+    }
+
+    fn on_close(&self, id: Id, _ctx: Context<'_, S>) {
+        let _reentry = crate::sampler::enter_reentry_zone();
+        let Some(span_id): Option<SpanId> = NonZeroU64::new(id.into_u64()) else {
+            return;
+        };
+        if let Some(entry) = self.shared.metadata.write().get_mut(&span_id) {
+            entry.closed = true;
+        }
     }
 }

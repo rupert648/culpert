@@ -25,25 +25,21 @@ impl TracingSpanContext {
 
 impl SpanContext for TracingSpanContext {
     fn current_span(&self) -> Option<SpanId> {
-        // `tracing::Span::current()` is a thread-local read; `Span::id()`
-        // returns `Option<Id>` where `Id` is a non-zero `u64`. Both are
-        // alloc-free in steady state on the tested subscribers
-        // (tracing-subscriber's Registry).
         let id = ::tracing::Span::current().id()?;
         NonZeroU64::new(id.into_u64())
     }
 
     fn metadata(&self, span: SpanId) -> Option<SpanMetadata> {
-        self.shared.metadata.read().get(&span).cloned()
+        self.shared
+            .metadata
+            .read()
+            .get(&span)
+            .map(|e| e.meta.clone())
     }
 
     fn on_snapshot(&self) {
-        // Same rationale as in `crate::foundations::FoundationsSpanContext`:
-        // `CulpertLayer::on_new_span` inserts one entry per tracing::span::Id
-        // observed, and tracing-subscriber's Registry mints a fresh Id per
-        // span instance. Without eviction the map grows for the process
-        // lifetime. The aggregator has already cloned every metadata entry
-        // it needs into the emitted `Profile`.
-        self.shared.metadata.write().clear();
+        // Evict only spans that have already closed so in-flight spans never
+        // lose their names across snapshots.
+        self.shared.metadata.write().retain(|_, e| !e.closed);
     }
 }

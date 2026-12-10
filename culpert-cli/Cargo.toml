@@ -36,7 +36,11 @@ cloudflare-access = []
 [dependencies]
 culpert = { workspace = true }
 clap = { workspace = true }
+flate2 = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+toml = { workspace = true }
 ureq = { workspace = true }
 
 [dev-dependencies]

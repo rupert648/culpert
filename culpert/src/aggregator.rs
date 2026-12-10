@@ -1,11 +1,13 @@
 //! Snapshot path: drain per-thread sample buffers, bucket by `(span, frames)`,
-//! resolve symbols, return a [`Profile`].
+//! resolve symbols (with per-snapshot IP caching), and return a [`Profile`].
 
 use crate::config::Config;
 use crate::sample::RawSample;
 use crate::span::{SpanContext, SpanId, SpanMetadata};
+use crate::stack_capture::Frames;
 use crate::thread_state;
 use std::collections::HashMap;
+use std::path::Path;
 
 /// One resolved stack frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,10 +39,8 @@ pub struct ProfileEntry {
     /// for individual buckets the Monte-Carlo standard error scales as
     /// `~sqrt(rate_bytes × bytes_total)`.
     ///
-    /// (Pre-v0.2 versions of culpert exposed raw `Layout::size()` sums here
-    /// and required downstream tooling to apply a heuristic correction;
-    /// see [`crate::Config::rate_bytes`] and the v0.2 changelog entry on
-    /// geometric sampling for the full story.)
+    /// When `Config::rate_bytes == 0` (exact mode), this equals the exact
+    /// sum of allocated bytes with zero sampling variance.
     pub bytes_total: u64,
     /// Number of samples in this bucket.
     pub samples: u64,
@@ -49,46 +49,98 @@ pub struct ProfileEntry {
 /// A snapshot of accumulated allocation samples since the last snapshot.
 ///
 /// Note: snapshots are *destructive* — taking a snapshot drains every
-/// thread's per-thread sample buffer.
-#[derive(Clone, Debug)]
+/// thread's per-thread sample buffer and resets the per-window counters.
+#[derive(Clone, Debug, Default)]
 pub struct Profile {
     /// One entry per unique `(span, callsite)` pair.
     pub entries: Vec<ProfileEntry>,
-    /// Metadata for every span ID referenced by `entries`.
+    /// Metadata for every span ID referenced by `entries` (plus transitive
+    /// parents).
     pub spans: HashMap<SpanId, SpanMetadata>,
     /// Total samples dropped due to per-thread buffer overflow.
     /// A non-zero value means the profile under-counts allocations
     /// proportionally on the affected threads — increase
     /// [`Config::buffer_capacity`] or snapshot more frequently.
     pub dropped_samples: u64,
+    /// Elapsed wall-clock duration of this snapshot window in nanoseconds.
+    pub duration_nanos: u64,
+    /// Exact process-wide bytes allocated across all tracked threads during
+    /// this window (zero sampling noise).
+    pub exact_alloc_bytes: u64,
+    /// Exact process-wide allocation operations across all tracked threads.
+    pub exact_alloc_count: u64,
+    /// Exact process-wide bytes deallocated across all tracked threads during
+    /// this window.
+    pub exact_dealloc_bytes: u64,
+    /// Exact process-wide deallocation operations across all tracked threads.
+    pub exact_dealloc_count: u64,
     /// Copy of the config the profile was taken with, for downstream tools.
     pub config: Config,
 }
 
-pub(crate) fn snapshot(config: &Config, ctx: &dyn SpanContext) -> Profile {
+impl Profile {
+    /// Total estimated bytes across all [`entries`](Self::entries).
+    pub fn total_bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.bytes_total))
+    }
+
+    /// Total recorded samples across all [`entries`](Self::entries).
+    pub fn total_samples(&self) -> u64 {
+        self.entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.samples))
+    }
+
+    /// Exact net retained bytes (`exact_alloc_bytes - exact_dealloc_bytes`)
+    /// observed during this snapshot window. Positive values indicate net
+    /// heap growth (or potential leaks) over the window.
+    pub fn net_retained_bytes(&self) -> i128 {
+        self.exact_alloc_bytes as i128 - self.exact_dealloc_bytes as i128
+    }
+
+    /// Encode this profile as raw pprof protobuf bytes.
+    pub fn encode_pprof(&self) -> Vec<u8> {
+        crate::pprof::encode(self)
+    }
+
+    /// Encode this profile as gzip-compressed pprof bytes (`*.pb.gz`).
+    pub fn encode_pprof_gzipped(&self) -> std::io::Result<Vec<u8>> {
+        crate::pprof::encode_gzipped(self)
+    }
+
+    /// Encode and write this profile as a gzip-compressed `.pb.gz` file at
+    /// `path`, creating parent directories automatically. Returns the number
+    /// of compressed bytes written.
+    pub fn write_pprof_gzipped(&self, path: impl AsRef<Path>) -> std::io::Result<usize> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = self.encode_pprof_gzipped()?;
+        std::fs::write(path, &bytes)?;
+        Ok(bytes.len())
+    }
+}
+
+pub(crate) fn snapshot(config: &Config, ctx: &dyn SpanContext, duration_nanos: u64) -> Profile {
     crate::debug::dbglog!("aggregator::snapshot: starting drain");
 
-    // Drain every live thread.
+    // Drain every live thread + deceased threads.
     let mut raw: Vec<RawSample> = Vec::new();
-    let dropped_samples = thread_state::drain_all(&mut raw);
+    let (dropped_samples, exact) = thread_state::drain_all(&mut raw);
 
     crate::debug::dbglog!(
         "aggregator::snapshot: drain done, {} raw samples",
         raw.len()
     );
 
-    // Bucket by (span, hash of frames). We keep raw IPs for the bucket key
-    // and the canonical frame list, then resolve symbols once per bucket
-    // at the end (resolution is by far the most expensive step).
-    //
-    // Each sample's contribution to the per-bucket `bytes_total` is the
-    // Bernstein-corrected weight, not the raw `Layout::size()`. See
-    // `bernstein_weight` below.
-    let mut buckets: HashMap<(Option<SpanId>, u64), Bucket> = HashMap::new();
+    // Bucket by exact (span, frames) so distinct callsites can never collide.
+    // Each sample contributes its Bernstein-corrected weight.
+    let mut buckets: HashMap<(Option<SpanId>, Frames), Bucket> = HashMap::new();
     for s in raw {
-        let key = (s.span, hash_frames(&s.frames));
-        let entry = buckets.entry(key).or_insert_with(|| Bucket {
-            frames: s.frames.iter().copied().collect(),
+        let entry = buckets.entry((s.span, s.frames)).or_insert(Bucket {
             bytes_total: 0,
             samples: 0,
         });
@@ -103,25 +155,30 @@ pub(crate) fn snapshot(config: &Config, ctx: &dyn SpanContext) -> Profile {
         buckets.len()
     );
 
+    // Cache symbol resolution per unique instruction pointer across all
+    // buckets — services commonly have thousands of buckets sharing a few
+    // hundred distinct IPs, making this 10x–100x faster than resolving per
+    // bucket.
+    let mut ip_cache: HashMap<usize, Frame> = HashMap::new();
     let entries: Vec<ProfileEntry> = buckets
         .into_iter()
-        .map(|((span, _), b)| ProfileEntry {
+        .map(|((span, frames), b)| ProfileEntry {
             span,
-            frames: resolve_frames(&b.frames),
+            frames: resolve_frames(&frames, &mut ip_cache),
             bytes_total: b.bytes_total,
             samples: b.samples,
         })
         .collect();
 
-    crate::debug::dbglog!("aggregator::snapshot: resolved, looking up span metadata");
+    crate::debug::dbglog!(
+        "aggregator::snapshot: resolved {} unique IPs, looking up span metadata",
+        ip_cache.len()
+    );
 
     // Seed the spans map with metadata for every span referenced by a
     // sample, then walk parent chains transitively so the report can
     // build a complete tree even when a parent span had no allocations
-    // of its own (and therefore no direct samples). The `entry`-based
-    // dedupe handles cycles automatically: if a node is already in the
-    // map, the `or_insert_with` closure doesn't run and we don't
-    // re-enqueue its parent.
+    // of its own (and therefore no direct samples).
     let mut spans: HashMap<SpanId, SpanMetadata> = HashMap::new();
     let mut frontier: Vec<SpanId> = Vec::new();
     for entry in &entries {
@@ -152,10 +209,7 @@ pub(crate) fn snapshot(config: &Config, ctx: &dyn SpanContext) -> Profile {
     }
 
     // Let the SpanContext evict its internal metadata cache now that we've
-    // copied everything we need into `spans`. Default impl is a no-op; the
-    // foundations / tracing / local-scope adapters override this to drop
-    // per-span-instance entries that would otherwise grow without bound for
-    // the process lifetime. See `SpanContext::on_snapshot` docs.
+    // copied everything we need into `spans`.
     ctx.on_snapshot();
 
     crate::debug::dbglog!("aggregator::snapshot: done");
@@ -164,24 +218,18 @@ pub(crate) fn snapshot(config: &Config, ctx: &dyn SpanContext) -> Profile {
         entries,
         spans,
         dropped_samples,
+        duration_nanos,
+        exact_alloc_bytes: exact.alloc_bytes,
+        exact_alloc_count: exact.alloc_count,
+        exact_dealloc_bytes: exact.dealloc_bytes,
+        exact_dealloc_count: exact.dealloc_count,
         config: config.clone(),
     }
 }
 
 struct Bucket {
-    frames: Vec<usize>,
     bytes_total: u64,
     samples: u64,
-}
-
-/// FNV-1a 64-bit. Deterministic, fast, no DOS-resistance needed for IP hashes.
-fn hash_frames(frames: &[usize]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for ip in frames {
-        h ^= *ip as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
 }
 
 /// Bernstein correction for geometric sampling.
@@ -199,10 +247,7 @@ fn hash_frames(frames: &[usize]) -> u64 {
 /// For `bytes << rate` it inflates to ~`rate`, statistically representing
 /// the many similar small allocs that *weren't* sampled.
 ///
-/// `rate == 0` falls back to raw bytes (sampling disabled, no correction
-/// needed). Numerical underflow on absurdly small allocs falls back to raw
-/// bytes too — the under-attribution is bounded by `f64::EPSILON · bytes`,
-/// well below any meaningful resolution.
+/// `rate == 0` falls back to raw bytes (exact mode, no correction needed).
 fn bernstein_weight(bytes: u64, rate: u64) -> u64 {
     if rate == 0 {
         return bytes;
@@ -213,31 +258,38 @@ fn bernstein_weight(bytes: u64, rate: u64) -> u64 {
     (b / p_sampled.max(f64::EPSILON)) as u64
 }
 
-fn resolve_frames(ips: &[usize]) -> Vec<Frame> {
+fn resolve_frames(ips: &[usize], cache: &mut HashMap<usize, Frame>) -> Vec<Frame> {
     ips.iter()
         .map(|&ip| {
-            let mut name: Option<String> = None;
-            let mut filename: Option<String> = None;
-            let mut lineno: Option<u32> = None;
-            // SAFETY: backtrace::resolve takes a *mut c_void which it does not
-            // dereference; it consults debug info. The cast is safe.
-            backtrace::resolve(ip as *mut _, |sym| {
-                if name.is_none() {
-                    name = sym.name().map(|n| n.to_string());
-                }
-                if filename.is_none() {
-                    filename = sym.filename().map(|p| p.to_string_lossy().into_owned());
-                }
-                if lineno.is_none() {
-                    lineno = sym.lineno();
-                }
-            });
-            Frame {
-                ip,
-                name,
-                filename,
-                lineno,
-            }
+            cache
+                .entry(ip)
+                .or_insert_with(|| resolve_one_ip(ip))
+                .clone()
         })
         .collect()
+}
+
+fn resolve_one_ip(ip: usize) -> Frame {
+    let mut name: Option<String> = None;
+    let mut filename: Option<String> = None;
+    let mut lineno: Option<u32> = None;
+    // SAFETY: backtrace::resolve takes a *mut c_void which it does not
+    // dereference; it consults debug info. The cast is safe.
+    backtrace::resolve(ip as *mut _, |sym| {
+        if name.is_none() {
+            name = sym.name().map(|n| n.to_string());
+        }
+        if filename.is_none() {
+            filename = sym.filename().map(|p| p.to_string_lossy().into_owned());
+        }
+        if lineno.is_none() {
+            lineno = sym.lineno();
+        }
+    });
+    Frame {
+        ip,
+        name,
+        filename,
+        lineno,
+    }
 }

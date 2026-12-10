@@ -24,6 +24,7 @@
 
 use crate::scope;
 use crate::span::SpanId;
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -62,9 +63,9 @@ impl<F: Future> ScopedFuture<F> {
     /// The caller's current span (from the thread-local scope stack at
     /// the point of this call) is captured as the parent.
     ///
-    /// `name` must be `&'static str` because it is stored in the global
-    /// metadata cache (same constraint as [`scope::enter`]).
-    pub fn new(name: &'static str, inner: F) -> Self {
+    /// Accepts `&'static str` (zero allocation), `String`, or
+    /// `Cow<'static, str>`.
+    pub fn new(name: impl Into<Cow<'static, str>>, inner: F) -> Self {
         let (id, _parent) = scope::mint(name);
         Self { id, inner }
     }
@@ -75,9 +76,19 @@ impl<F: Future> ScopedFuture<F> {
     /// the caller's current scope-stack top — e.g. when spawning from
     /// a context where the parent span is known but may not be on the
     /// current thread's stack.
-    pub fn new_with_parent(name: &'static str, parent: Option<SpanId>, inner: F) -> Self {
+    pub fn new_with_parent(
+        name: impl Into<Cow<'static, str>>,
+        parent: Option<SpanId>,
+        inner: F,
+    ) -> Self {
         let id = scope::mint_with_parent(name, parent);
         Self { id, inner }
+    }
+}
+
+impl<F> Drop for ScopedFuture<F> {
+    fn drop(&mut self) {
+        scope::close(self.id);
     }
 }
 

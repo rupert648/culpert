@@ -75,11 +75,11 @@ fn make_profile(parse_bytes: u64, response_bytes: u64) -> Vec<u8> {
             },
         ],
         spans,
-        dropped_samples: 0,
         config: Config {
             rate_bytes: RATE,
             ..Default::default()
         },
+        ..Default::default()
     };
     culpert::pprof::encode_gzipped(&profile).unwrap()
 }
@@ -280,11 +280,11 @@ fn report_groups_unknown_parents_by_all_child_names() {
     let profile = Profile {
         entries,
         spans,
-        dropped_samples: 0,
         config: Config {
             rate_bytes: RATE,
             ..Default::default()
         },
+        ..Default::default()
     };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("unknown-parents.pb.gz");

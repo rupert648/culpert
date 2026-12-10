@@ -4,7 +4,7 @@ expression: out
 ---
 Top spans by allocation (24 samples, sample rate 64.00 KB/alloc):
   `bytes` is the Bernstein-corrected, unbiased estimate of total bytes
-  allocated under each span (see CHANGELOG: geometric sampling).
+  allocated under each span (exact when rate = 0).
 
   span               samples           bytes  bytes %
   --------------  ----------  --------------  -------
