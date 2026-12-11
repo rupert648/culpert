@@ -54,8 +54,8 @@ inputs:
 
   project:
     description: >
-      Project identifier scoping profiles in culpert-archive. Defaults
-      to the GitHub repository name (`github.event.repository.name`).
+      Project identifier scoping profiles in a multi-tenant
+      culpert-archive instance. Leave empty for single-tenant archives.
     required: false
     default: ""
 
@@ -214,7 +214,7 @@ runs:
       env:
         CULPERT_ARCHIVE: ${{ inputs.archive-url }}
         CULPERT_TOKEN: ${{ inputs.archive-token }}
-        CULPERT_PROJECT: ${{ inputs.project || github.event.repository.name }}
+        CULPERT_PROJECT: ${{ inputs.project }}
         # Access service-token headers. Read by culpert-cli when built
         # with `--features cloudflare-access`. Empty / unset on archives
         # without Access in front (the binary just doesn't send the
@@ -314,7 +314,7 @@ runs:
       env:
         CULPERT_ARCHIVE: ${{ inputs.archive-url }}
         CULPERT_TOKEN: ${{ inputs.archive-token }}
-        CULPERT_PROJECT: ${{ inputs.project || github.event.repository.name }}
+        CULPERT_PROJECT: ${{ inputs.project }}
         GITHUB_SHA: ${{ inputs.commit-sha || github.event.pull_request.head.sha || github.sha }}
         GITHUB_REF_NAME: ${{ inputs.branch || github.head_ref || github.ref_name }}
         # See pull-step env above for the Access-headers context.

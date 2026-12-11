@@ -114,7 +114,6 @@ jobs:
       with:
         archive-url: ${{ vars.CULPERT_ARCHIVE }}
         archive-token: ${{ secrets.CULPERT_TOKEN }}
-        project: culpert
         culpert-cli: ./target/release/culpert
         profile: /tmp/example-macros.pb.gz
         # TODO: flip to "true" once main has a few weeks of stable

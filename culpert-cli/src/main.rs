@@ -200,9 +200,10 @@ enum Cmd {
         #[arg(long, env = "CULPERT_TOKEN")]
         token: String,
 
-        /// Project identifier.
+        /// Project identifier for multi-tenant archive deployments. Omit for
+        /// single-tenant archives serving `/v1/profiles/...`.
         #[arg(long, env = "CULPERT_PROJECT")]
-        project: String,
+        project: Option<String>,
 
         /// Commit SHA to key this upload by.
         #[arg(long, value_name = "SHA", env = "GITHUB_SHA")]
@@ -242,9 +243,10 @@ enum Cmd {
         #[arg(long, env = "CULPERT_TOKEN")]
         token: String,
 
-        /// Project identifier.
+        /// Project identifier for multi-tenant archive deployments. Omit for
+        /// single-tenant archives serving `/v1/profiles/...`.
         #[arg(long, env = "CULPERT_PROJECT")]
-        project: String,
+        project: Option<String>,
 
         /// Pull by exact commit SHA. Mutually exclusive with `--latest-of`.
         #[arg(long, value_name = "SHA", conflicts_with = "latest_of")]
@@ -384,7 +386,7 @@ fn main() {
                 &file,
                 &endpoint,
                 &token,
-                &project,
+                project.as_deref(),
                 &commit_sha,
                 branch.as_deref(),
                 cf_access,
@@ -413,7 +415,7 @@ fn main() {
             run_pull(
                 &endpoint,
                 &token,
-                &project,
+                project.as_deref(),
                 sha.as_deref(),
                 latest_of.as_deref(),
                 output.as_ref(),
@@ -480,7 +482,7 @@ fn run_upload(
     file: &PathBuf,
     endpoint: &str,
     token: &str,
-    project: &str,
+    project: Option<&str>,
     commit_sha: &str,
     branch: Option<&str>,
     cf_access: Option<archive::CfAccess>,
@@ -488,7 +490,7 @@ fn run_upload(
     let ep = archive::Endpoint {
         url: endpoint.to_string(),
         token: token.to_string(),
-        project: project.to_string(),
+        project: project.map(ToOwned::to_owned),
         cf_access,
     };
     let response = archive::upload(&ep, file, commit_sha, branch)?;
@@ -508,7 +510,7 @@ fn run_upload(
 fn run_pull(
     endpoint: &str,
     token: &str,
-    project: &str,
+    project: Option<&str>,
     sha: Option<&str>,
     latest_of: Option<&str>,
     output: Option<&PathBuf>,
@@ -529,7 +531,7 @@ fn run_pull(
     let ep = archive::Endpoint {
         url: endpoint.to_string(),
         token: token.to_string(),
-        project: project.to_string(),
+        project: project.map(ToOwned::to_owned),
         cf_access,
     };
     let found = archive::pull(&ep, &target, output, allow_missing)?;
