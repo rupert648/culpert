@@ -22,6 +22,9 @@
 /// Returned interval is always `>= 1`.
 #[inline]
 pub(crate) fn geometric_interval(rate_bytes: u64) -> u64 {
+    if rate_bytes == 0 {
+        return 0;
+    }
     // .max(EPSILON) guards against the rare fastrand-returns-exact-0
     // that would give us `-ln(0) = +inf`.
     let u = fastrand::f64().max(f64::EPSILON);

@@ -12,11 +12,9 @@
 //!
 //! pprof's heap-profile convention uses two values per sample:
 //!
-//! - `allocations / count` — number of sampled allocations
-//! - `space / bytes`       — sum of `Layout::size()` across those allocations
-//!
-//! Multiply by `Profile::config.rate_bytes` to recover an unbiased estimate
-//! of total bytes / total allocations.
+//! - `allocations / count` — number of sampled allocations in this bucket
+//! - `space / bytes`       — Bernstein-corrected unbiased estimate of bytes
+//!   allocated (or exact bytes when `period == 0`)
 //!
 //! ## Span attribution
 //!
@@ -493,11 +491,46 @@ fn build_proto(profile: &Profile) -> proto::Profile {
         .unwrap_or(0);
 
     // Embed user-supplied metadata as pprof `comment` lines in
-    // `key=value` form. Sorted by key so the on-disk byte sequence is
-    // deterministic across runs with the same metadata — important for
-    // tests and content-addressing storage.
-    let mut metadata_pairs: Vec<(&String, &String)> = profile.config.metadata.iter().collect();
-    metadata_pairs.sort_by(|a, b| a.0.cmp(b.0));
+    // `key=value` form, followed by non-zero internal `culpert.*`
+    // diagnostic entries. Sorted by key so the on-disk byte sequence is
+    // deterministic across runs with the same inputs.
+    let mut metadata_pairs: Vec<(String, String)> = profile
+        .config
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if profile.dropped_samples > 0 {
+        metadata_pairs.push((
+            DIAG_DROPPED_SAMPLES.to_string(),
+            profile.dropped_samples.to_string(),
+        ));
+    }
+    if profile.exact_alloc_bytes > 0 {
+        metadata_pairs.push((
+            DIAG_EXACT_ALLOC_BYTES.to_string(),
+            profile.exact_alloc_bytes.to_string(),
+        ));
+    }
+    if profile.exact_alloc_count > 0 {
+        metadata_pairs.push((
+            DIAG_EXACT_ALLOC_COUNT.to_string(),
+            profile.exact_alloc_count.to_string(),
+        ));
+    }
+    if profile.exact_dealloc_bytes > 0 {
+        metadata_pairs.push((
+            DIAG_EXACT_DEALLOC_BYTES.to_string(),
+            profile.exact_dealloc_bytes.to_string(),
+        ));
+    }
+    if profile.exact_dealloc_count > 0 {
+        metadata_pairs.push((
+            DIAG_EXACT_DEALLOC_COUNT.to_string(),
+            profile.exact_dealloc_count.to_string(),
+        ));
+    }
+    metadata_pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let comment: Vec<i64> = metadata_pairs
         .into_iter()
         .map(|(k, v)| strs.intern(&format!("{k}={v}")))
@@ -513,7 +546,7 @@ fn build_proto(profile: &Profile) -> proto::Profile {
         drop_frames: 0,
         keep_frames: 0,
         time_nanos,
-        duration_nanos: 0,
+        duration_nanos: profile.duration_nanos.min(i64::MAX as u64) as i64,
         period_type: Some(period_type),
         period: profile.config.rate_bytes as i64,
         comment,
@@ -521,11 +554,71 @@ fn build_proto(profile: &Profile) -> proto::Profile {
     }
 }
 
-/// Extract the `key=value` metadata embedded by [`encode`] into a
-/// decoded pprof profile's comment field. Pairs whose comment doesn't
-/// match the `key=value` shape are skipped silently — third-party pprof
-/// tools sometimes emit free-form comments which we don't want to mis-
-/// parse as metadata.
+const DIAG_PREFIX: &str = "culpert.";
+const DIAG_DROPPED_SAMPLES: &str = "culpert.dropped_samples";
+const DIAG_EXACT_ALLOC_BYTES: &str = "culpert.exact_alloc_bytes";
+const DIAG_EXACT_ALLOC_COUNT: &str = "culpert.exact_alloc_count";
+const DIAG_EXACT_DEALLOC_BYTES: &str = "culpert.exact_dealloc_bytes";
+const DIAG_EXACT_DEALLOC_COUNT: &str = "culpert.exact_dealloc_count";
+
+/// Internal capture diagnostics recovered from a decoded pprof profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProfileDiagnostics {
+    /// Elapsed profiling window duration in nanoseconds (`0` if unrecorded).
+    pub duration_nanos: u64,
+    /// Number of samples dropped due to per-thread buffer overflow.
+    pub dropped_samples: u64,
+    /// Exact process-wide bytes allocated, if recorded by culpert >= 0.3.
+    pub exact_alloc_bytes: Option<u64>,
+    /// Exact process-wide allocation count, if recorded.
+    pub exact_alloc_count: Option<u64>,
+    /// Exact process-wide bytes deallocated, if recorded.
+    pub exact_dealloc_bytes: Option<u64>,
+    /// Exact process-wide deallocation count, if recorded.
+    pub exact_dealloc_count: Option<u64>,
+}
+
+impl ProfileDiagnostics {
+    /// Exact net retained bytes (`exact_alloc_bytes - exact_dealloc_bytes`)
+    /// if both counters were recorded.
+    pub fn net_retained_bytes(&self) -> Option<i128> {
+        Some(self.exact_alloc_bytes? as i128 - self.exact_dealloc_bytes.unwrap_or(0) as i128)
+    }
+}
+
+/// Extract culpert-recorded capture diagnostics (dropped samples, duration,
+/// exact process-wide alloc/dealloc totals) from a decoded pprof profile.
+pub fn diagnostics(profile: &proto::Profile) -> ProfileDiagnostics {
+    let mut diag = ProfileDiagnostics {
+        duration_nanos: profile.duration_nanos.max(0) as u64,
+        ..Default::default()
+    };
+    for &idx in &profile.comment {
+        let Some(s) = profile.string_table.get(idx as usize) else {
+            continue;
+        };
+        let Some((k, v)) = s.split_once('=') else {
+            continue;
+        };
+        match k {
+            DIAG_DROPPED_SAMPLES => {
+                if let Ok(n) = v.parse::<u64>() {
+                    diag.dropped_samples = n;
+                }
+            }
+            DIAG_EXACT_ALLOC_BYTES => diag.exact_alloc_bytes = v.parse::<u64>().ok(),
+            DIAG_EXACT_ALLOC_COUNT => diag.exact_alloc_count = v.parse::<u64>().ok(),
+            DIAG_EXACT_DEALLOC_BYTES => diag.exact_dealloc_bytes = v.parse::<u64>().ok(),
+            DIAG_EXACT_DEALLOC_COUNT => diag.exact_dealloc_count = v.parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    diag
+}
+
+/// Extract the user-supplied `key=value` metadata embedded by [`encode`]
+/// into a decoded pprof profile's comment field. Internal `culpert.*`
+/// diagnostic entries and free-form comments without `=` are excluded.
 ///
 /// Used by `culpert-cli` to surface the embedded metadata via
 /// `culpert info` and to include it in `culpert diff --format json`
@@ -539,6 +632,9 @@ pub fn metadata(profile: &proto::Profile) -> std::collections::HashMap<String, S
         let Some((k, v)) = s.split_once('=') else {
             continue;
         };
+        if k.starts_with(DIAG_PREFIX) {
+            continue;
+        }
         out.insert(k.to_string(), v.to_string());
     }
     out
@@ -616,8 +712,8 @@ mod tests {
                 },
             ],
             spans,
-            dropped_samples: 0,
             config: Config::default(),
+            ..Default::default()
         }
     }
 
@@ -698,12 +794,7 @@ mod tests {
 
     #[test]
     fn empty_profile_encodes() {
-        let profile = Profile {
-            entries: vec![],
-            spans: std::collections::HashMap::new(),
-            dropped_samples: 0,
-            config: Config::default(),
-        };
+        let profile = Profile::default();
         let bytes = encode(&profile);
         let decoded = proto::Profile::decode(&bytes[..]).expect("decode");
         assert_eq!(decoded.sample.len(), 0);
@@ -721,13 +812,11 @@ mod tests {
         md.insert("service".to_string(), "edge-worker".to_string());
 
         let profile = Profile {
-            entries: vec![],
-            spans: std::collections::HashMap::new(),
-            dropped_samples: 0,
             config: Config {
                 metadata: md.clone(),
                 ..Config::default()
             },
+            ..Default::default()
         };
         let bytes = encode(&profile);
         let decoded = proto::Profile::decode(&bytes[..]).expect("decode");
@@ -816,8 +905,8 @@ mod tests {
                 samples: 1,
             }],
             spans: std::collections::HashMap::new(),
-            dropped_samples: 0,
             config: crate::config::Config::default(),
+            ..Default::default()
         };
 
         let bytes = encode(&profile);
@@ -833,7 +922,7 @@ mod tests {
     fn metadata_skips_malformed_comments() {
         // Hand-craft a proto::Profile whose `comment` field includes both
         // a valid metadata line and a free-form comment without `=`.
-        // The reader must ignore the latter, not panic or mis-parse it.
+        // The reader must ignore the latter, not panic or misparse it.
         let string_table = vec![
             String::new(),           // index 0: required empty
             "k=v".to_string(),       // valid kv
@@ -853,5 +942,35 @@ mod tests {
         p.comment.push(99);
         let recovered = metadata(&p);
         assert_eq!(recovered.len(), 1);
+    }
+
+    #[test]
+    fn diagnostics_round_trip_and_hidden_from_user_metadata() {
+        let profile = Profile {
+            dropped_samples: 42,
+            duration_nanos: 1_500_000_000,
+            exact_alloc_bytes: 10_000_000,
+            exact_alloc_count: 500,
+            exact_dealloc_bytes: 9_000_000,
+            exact_dealloc_count: 450,
+            config: Config::default().with_metadata("service", "edge"),
+            ..Default::default()
+        };
+
+        let bytes = encode(&profile);
+        let decoded = proto::Profile::decode(&bytes[..]).expect("decode");
+
+        let user_md = metadata(&decoded);
+        assert_eq!(user_md.len(), 1);
+        assert_eq!(user_md.get("service").map(String::as_str), Some("edge"));
+
+        let diag = diagnostics(&decoded);
+        assert_eq!(diag.dropped_samples, 42);
+        assert_eq!(diag.duration_nanos, 1_500_000_000);
+        assert_eq!(diag.exact_alloc_bytes, Some(10_000_000));
+        assert_eq!(diag.exact_alloc_count, Some(500));
+        assert_eq!(diag.exact_dealloc_bytes, Some(9_000_000));
+        assert_eq!(diag.exact_dealloc_count, Some(450));
+        assert_eq!(diag.net_retained_bytes(), Some(1_000_000));
     }
 }

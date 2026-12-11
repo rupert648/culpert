@@ -3,12 +3,12 @@
 use crate::sampler;
 use std::alloc::{GlobalAlloc, Layout};
 
-/// A `GlobalAlloc` wrapper that observes successful allocations.
+/// A `GlobalAlloc` wrapper that observes successful allocations and
+/// deallocations.
 ///
 /// Constructed in `static` position with [`TrackingAllocator::new`]. The
 /// allocator is a pure forwarder until [`crate::install`] is called; before
-/// install, the only overhead is one extra non-allocating function call per
-/// alloc (which the optimiser can usually inline away).
+/// install, the only overhead is a single relaxed atomic load per call.
 ///
 /// # Example
 ///
@@ -41,6 +41,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TrackingAllocator<A> {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        sampler::observe_dealloc(layout.size() as u64);
         // SAFETY: pointer + layout invariants come from the caller.
         unsafe { self.inner.dealloc(ptr, layout) }
     }
@@ -57,10 +58,8 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TrackingAllocator<A> {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: forwarding.
         let new_ptr = unsafe { self.inner.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() && new_size > layout.size() {
-            // Treat realloc-grow as a fresh alloc of the *delta*. Realloc-shrink
-            // contributes zero bytes to the profile.
-            sampler::observe((new_size - layout.size()) as u64);
+        if !new_ptr.is_null() {
+            sampler::observe_realloc(layout.size() as u64, new_size as u64);
         }
         new_ptr
     }

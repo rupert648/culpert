@@ -31,7 +31,7 @@ use std::path::PathBuf;
 pub struct Endpoint {
     pub url: String,
     pub token: String,
-    pub project: String,
+    pub project: Option<String>,
     pub cf_access: Option<CfAccess>,
 }
 
@@ -54,6 +54,25 @@ impl Endpoint {
     /// always produces a single-slash boundary.
     pub fn normalised_url(&self) -> &str {
         self.url.strip_suffix('/').unwrap_or(&self.url)
+    }
+
+    /// Base path for profile endpoints: project-scoped
+    /// (`/v1/projects/{project}/profiles`) when `project` is non-empty, or
+    /// single-tenant (`/v1/profiles`) when omitted.
+    pub fn profiles_base(&self) -> String {
+        match self
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            Some(project) => format!(
+                "{}/v1/projects/{}/profiles",
+                self.normalised_url(),
+                percent_encode(project)
+            ),
+            None => format!("{}/v1/profiles", self.normalised_url()),
+        }
     }
 }
 
@@ -81,12 +100,7 @@ pub fn upload(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let bytes = std::fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
 
-    let mut url = format!(
-        "{}/v1/projects/{}/profiles/{}",
-        endpoint.normalised_url(),
-        percent_encode(&endpoint.project),
-        commit_sha,
-    );
+    let mut url = format!("{}/{}", endpoint.profiles_base(), commit_sha);
     if let Some(b) = branch {
         // ureq doesn't url-encode query values automatically; manually
         // percent-encode anything unsafe. Branch names are usually
@@ -128,16 +142,10 @@ pub fn pull(
     allow_missing: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let url = match target {
-        PullTarget::BySha(sha) => format!(
-            "{}/v1/projects/{}/profiles/{}",
-            endpoint.normalised_url(),
-            percent_encode(&endpoint.project),
-            sha,
-        ),
+        PullTarget::BySha(sha) => format!("{}/{}", endpoint.profiles_base(), sha),
         PullTarget::LatestOf(branch) => format!(
-            "{}/v1/projects/{}/profiles/latest?branch={}",
-            endpoint.normalised_url(),
-            percent_encode(&endpoint.project),
+            "{}/latest?branch={}",
+            endpoint.profiles_base(),
             percent_encode(branch),
         ),
     };

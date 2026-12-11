@@ -52,6 +52,13 @@ inputs:
       doesn't capture it for you — you produce it in an earlier step.
     required: true
 
+  project:
+    description: >
+      Project identifier scoping profiles in a multi-tenant
+      culpert-archive instance. Leave empty for single-tenant archives.
+    required: false
+    default: ""
+
   culpert-cli:
     description: >
       Path to the `culpert` CLI binary (the one from
@@ -88,6 +95,35 @@ inputs:
       as a regression. Default 10.0.
     required: false
     default: "10.0"
+
+  min-span-bytes:
+    description: >
+      Hide spans whose allocated bytes are below this minimum in both
+      profiles. 0 disables this filter.
+    required: false
+    default: "0"
+
+  min-z:
+    description: >
+      Minimum statistical significance (z-score, in σ) required to
+      classify a change as a regression/improvement (e.g. "2.0" for
+      ~95% CI). "0" disables statistical gating.
+    required: false
+    default: "0"
+
+  policy:
+    description: >
+      Optional path to a `culpert.toml` / `.json` policy file for
+      per-span thresholds, glob ignores, and hard byte budgets.
+    required: false
+    default: ""
+
+  max-span-name-len:
+    description: >
+      Maximum span-name length in Markdown tables (middle-truncated
+      with `...`). "0" disables truncation.
+    required: false
+    default: "0"
 
   fail-on-regression:
     description: >
@@ -178,6 +214,7 @@ runs:
       env:
         CULPERT_ARCHIVE: ${{ inputs.archive-url }}
         CULPERT_TOKEN: ${{ inputs.archive-token }}
+        CULPERT_PROJECT: ${{ inputs.project }}
         # Access service-token headers. Read by culpert-cli when built
         # with `--features cloudflare-access`. Empty / unset on archives
         # without Access in front (the binary just doesn't send the
@@ -198,17 +235,32 @@ runs:
       shell: bash
       run: |
         if [ -s /tmp/culpert-baseline.pb.gz ]; then
+          DIFF_ARGS=(
+            --threshold-bytes "${{ inputs.threshold-bytes }}"
+            --threshold-pct "${{ inputs.threshold-pct }}"
+          )
+          if [ "${{ inputs.min-span-bytes }}" != "0" ]; then
+            DIFF_ARGS+=(--min-span-bytes "${{ inputs.min-span-bytes }}")
+          fi
+          if [ "${{ inputs.min-z }}" != "0" ]; then
+            DIFF_ARGS+=(--min-z "${{ inputs.min-z }}")
+          fi
+          if [ -n "${{ inputs.policy }}" ]; then
+            DIFF_ARGS+=(--policy "${{ inputs.policy }}")
+          fi
+          if [ "${{ inputs.max-span-name-len }}" != "0" ]; then
+            DIFF_ARGS+=(--max-span-name-len "${{ inputs.max-span-name-len }}")
+          fi
+
           ${{ inputs.culpert-cli }} diff \
             /tmp/culpert-baseline.pb.gz "${{ inputs.profile }}" \
             --format markdown \
-            --threshold-bytes "${{ inputs.threshold-bytes }}" \
-            --threshold-pct "${{ inputs.threshold-pct }}" \
+            "${DIFF_ARGS[@]}" \
             --no-fail > /tmp/culpert-diff.md
 
           ${{ inputs.culpert-cli }} diff \
             /tmp/culpert-baseline.pb.gz "${{ inputs.profile }}" \
-            --threshold-bytes "${{ inputs.threshold-bytes }}" \
-            --threshold-pct "${{ inputs.threshold-pct }}" \
+            "${DIFF_ARGS[@]}" \
             --no-fail
         else
           {
@@ -236,10 +288,23 @@ runs:
       shell: bash
       run: |
         if [ -s /tmp/culpert-baseline.pb.gz ]; then
+          DIFF_ARGS=(
+            --threshold-bytes "${{ inputs.threshold-bytes }}"
+            --threshold-pct "${{ inputs.threshold-pct }}"
+          )
+          if [ "${{ inputs.min-span-bytes }}" != "0" ]; then
+            DIFF_ARGS+=(--min-span-bytes "${{ inputs.min-span-bytes }}")
+          fi
+          if [ "${{ inputs.min-z }}" != "0" ]; then
+            DIFF_ARGS+=(--min-z "${{ inputs.min-z }}")
+          fi
+          if [ -n "${{ inputs.policy }}" ]; then
+            DIFF_ARGS+=(--policy "${{ inputs.policy }}")
+          fi
+
           ${{ inputs.culpert-cli }} diff \
             /tmp/culpert-baseline.pb.gz "${{ inputs.profile }}" \
-            --threshold-bytes "${{ inputs.threshold-bytes }}" \
-            --threshold-pct "${{ inputs.threshold-pct }}"
+            "${DIFF_ARGS[@]}"
         fi
 
     # Upload happens last so the pull above sees the previous build's
@@ -249,6 +314,7 @@ runs:
       env:
         CULPERT_ARCHIVE: ${{ inputs.archive-url }}
         CULPERT_TOKEN: ${{ inputs.archive-token }}
+        CULPERT_PROJECT: ${{ inputs.project }}
         GITHUB_SHA: ${{ inputs.commit-sha || github.event.pull_request.head.sha || github.sha }}
         GITHUB_REF_NAME: ${{ inputs.branch || github.head_ref || github.ref_name }}
         # See pull-step env above for the Access-headers context.

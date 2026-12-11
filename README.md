@@ -232,15 +232,22 @@ Top callsites in unattributed samples — outside any span:
   bytes::bytes_mut::BytesMut::reserve_inner                   2307      16.00 MB   15.85%
 ```
 
-### Compare two profiles — `culpert diff`
+### Compare profiles in CI — `culpert diff`
 
-For CI workflows: diff a "before" and "after" profile by `span_name` with
-both an absolute (`--threshold-bytes`) and a relative (`--threshold-pct`)
-gate. `--format markdown` produces output you can pipe straight into
-`$GITHUB_STEP_SUMMARY`:
+For CI workflows: diff one or more baseline profiles against a candidate
+profile by `span_name`, with:
+
+- **Absolute + relative thresholds** (`--threshold-bytes 1MiB`, `--threshold-pct 10`, `--min-span-bytes 20MiB`) — accepts plain byte integers or human units (`KiB`, `MiB`, `GB`).
+- **Statistical noise filtering** (`--min-z 2.0`, env `CULPERT_MIN_Z`): computes Horvitz-Thompson sampling standard error (`±1σ`) per span and reports a z-score signal (`🔴 6.4σ`, `🟠 2.3σ`, `⚪ 0.8σ`, or `exact` when captured with `Config::exact()`).
+- **Multi-baseline smoothing** (`--baseline b2.pb.gz --baseline b3.pb.gz`): uses per-span median and robust MAD empirical jitter across historical baselines so naturally noisy CI spans stop causing false alarms.
+- **Automatic callsite culprit drill-down** (`--callsites 5`): expands regressed, new, and over-budget spans to show the exact functions and `file:line` sites responsible for the delta.
+- **Policy files & hard budgets** (`--policy culpert.toml`): configure per-span thresholds, glob `ignore` patterns, `min_profile_bytes` capture sanity floors, and hard `max_bytes` / `max_total_bytes` ceilings that catch gradual allocation creep.
+- **Single-pass CI output** (`--write-json`, `--write-markdown`, `--max-span-name-len 80`): generate terminal output, structured JSON, and truncated Markdown PR comments in one invocation.
 
 ```sh
-$ culpert diff before.pb.gz after.pb.gz --format markdown
+$ culpert diff before.pb.gz after.pb.gz --format markdown \
+  --min-z 2.0 --threshold-bytes 1MiB --threshold-pct 10 \
+  --write-json /tmp/diff.json
 
 ### culpert: allocation diff
 
@@ -250,17 +257,42 @@ $ culpert diff before.pb.gz after.pb.gz --format markdown
 
 #### Regressions
 
-| Span | Before | After | Δ | Δ% |
-|------|-------:|------:|--:|---:|
-| `encode_response` | 1.53 MB | 4.58 MB | +3.05 MB | +200.00% |
+| Span | Before | After | Δ | Δ% | Noise (±1σ) | Signal |
+|------|-------:|------:|--:|---:|------------:|:------:|
+| `encode_response` | 1.53 MB | 4.58 MB | +3.05 MB | +200.00% | ±412.00 KB | 🔴 7.6σ |
 ```
 
-To suppress spans that allocate less than **20 MiB in both profiles**, add
-`--min-span-bytes 20971520` (default: `0`, disabled). A span reaching exactly
-20 MiB on either side remains eligible, including new and disappeared spans.
-The existing delta-size and percentage gates still apply; whole-profile totals
-include all spans. JSON retains suppressed rows as `quiet`. In `--tree` output,
-the minimum applies to the displayed subtree totals, including children.
+Example `culpert.toml` policy file:
+
+```toml
+ignore = ["(no span)", "telemetry::*"]
+
+[defaults]
+threshold_bytes = "1 MiB"
+threshold_pct = 10.0
+min_span_bytes = "512 KiB"
+min_z = 2.0
+min_profile_bytes = "20 MiB"
+
+[[spans]]
+match = "handle_*"
+threshold_pct = 3.0
+max_bytes = "50 MiB"
+```
+
+### Merge profiles — `culpert merge`
+
+Combine multiple shards (`--mode sum`) or smooth multiple runs into a single
+baseline profile (`--mode mean` or `--mode median`):
+
+```sh
+culpert merge --mode sum shard1.pb.gz shard2.pb.gz -o combined.pb.gz
+culpert merge --mode median run1.pb.gz run2.pb.gz run3.pb.gz -o baseline.pb.gz
+```
+
+`culpert info --format json --min-profile-bytes 20MiB profile.pb.gz` and
+`culpert report --format json profile.pb.gz` also emit structured JSON for CI
+scripts and coding agents.
 
 ```sh
 culpert diff before.pb.gz after.pb.gz --format markdown \

@@ -12,9 +12,20 @@ expression: out
 
 #### Regressions
 
-| Span | Before | After | Δ | Δ% |
-|------|-------:|------:|--:|---:|
-| `parse_input` | 512.00 KB | 768.00 KB | +256.00 KB | +50.00% |
+| Span | Before | After | Δ | Δ% | Noise (±1σ) | Signal |
+|------|-------:|------:|--:|---:|------------:|:------:|
+| `parse_input` | 512.00 KB | 768.00 KB | +256.00 KB | +50.00% | ±252.04 KB | ⚪ 1.0σ |
+
+<details>
+<summary><b>Top callsite culprits in regressed spans</b></summary>
+
+**`parse_input`** (+256.00 KB)
+
+| Callsite | Before | After | Δ |
+|----------|-------:|------:|--:|
+| `my_app::parse::run  (src/parse.rs:42)` | 512.00 KB | 768.00 KB | +256.00 KB |
+
+</details>
 
 #### Improvements
 

@@ -103,10 +103,10 @@ impl SpanContext for FoundationsSpanContext {
         // unwind doesn't disturb it. The thread-local
         // `SUPPRESS_PANIC_HOOK` flag tells our installed hook to skip the
         // diagnostic print on stderr for this expected panic.
-        SUPPRESS_PANIC_HOOK.with(|c| c.set(true));
+        let _ = SUPPRESS_PANIC_HOOK.try_with(|c| c.set(true));
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.current_span_inner()));
-        SUPPRESS_PANIC_HOOK.with(|c| c.set(false));
+        let _ = SUPPRESS_PANIC_HOOK.try_with(|c| c.set(false));
         result.ok().flatten()
     }
 

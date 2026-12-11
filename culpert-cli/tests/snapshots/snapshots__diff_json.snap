@@ -4,13 +4,26 @@ expression: out
 ---
 {
   "after": {
+    "dropped_samples": 0,
+    "duration_nanos": 0,
+    "exact_alloc_bytes": null,
+    "exact_dealloc_bytes": null,
     "metadata": {},
+    "net_retained_bytes": null,
     "path": "[AFTER]",
+    "rate_bytes": 65536,
     "total_bytes": 1835008
   },
   "before": {
+    "baseline_count": 1,
+    "dropped_samples": 0,
+    "duration_nanos": 0,
+    "exact_alloc_bytes": null,
+    "exact_dealloc_bytes": null,
     "metadata": {},
+    "net_retained_bytes": null,
     "path": "[BEFORE]",
+    "rate_bytes": 65536,
     "total_bytes": 1572864
   },
   "rate_bytes": 65536,
@@ -18,10 +31,20 @@ expression: out
     {
       "after": 786432,
       "before": 524288,
+      "callsites": [
+        {
+          "after": 786432,
+          "before": 524288,
+          "delta": 262144,
+          "label": "my_app::parse::run  (src/parse.rs:42)"
+        }
+      ],
       "delta": 262144,
       "kind": "regression",
       "name": "parse_input",
-      "pct": 50.0
+      "pct": 50.0,
+      "se_bytes": 258094,
+      "z_score": 1.0156933923346634
     },
     {
       "after": 1048576,
@@ -29,20 +52,28 @@ expression: out
       "delta": 0,
       "kind": "quiet",
       "name": "build_response",
-      "pct": 0.0
+      "pct": 0.0,
+      "se_bytes": 370728,
+      "z_score": 0.0
     }
   ],
   "schema_version": 1,
   "summary": {
+    "budget_exceeded": 0,
     "had_regressions": true,
+    "ignored": 0,
     "improvements": 0,
     "quiet": 1,
     "regressions": 1,
+    "total_budget_exceeded": false,
     "total_delta_bytes": 262144
   },
   "thresholds": {
     "bytes": 4096,
+    "max_total_bytes": null,
+    "min_profile_bytes": 0,
     "min_span_bytes": 0,
+    "min_z": 0.0,
     "pct": 5.0
   }
 }

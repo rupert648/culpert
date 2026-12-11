@@ -11,9 +11,13 @@ Allocation diff:
   filter:  show changes ≥ 4.00 KB AND ≥ 5.00%
 
 Regressions:
-  span                        before         after             Δ        Δ%
-  --------------------  ------------  ------------  ------------  --------
-  parse_input              512.00 KB     768.00 KB    +256.00 KB   +50.00%
+  span                        before         after             Δ        Δ%    signal
+  --------------------  ------------  ------------  ------------  --------  --------
+  parse_input              512.00 KB     768.00 KB    +256.00 KB   +50.00%      1.0σ
+
+Top callsite culprits in regressed spans:
+  parse_input (+256.00 KB):
+      +256.00 KB  (512.00 KB -> 768.00 KB)  my_app::parse::run  (src/parse.rs:42)
 
 Improvements: none
 

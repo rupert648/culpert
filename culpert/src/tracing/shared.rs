@@ -9,13 +9,16 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+pub(crate) struct TracingSpanEntry {
+    pub(crate) meta: SpanMetadata,
+    pub(crate) closed: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Shared {
-    /// Filled by `CulpertLayer::on_new_span`; read by
-    /// `TracingSpanContext::metadata`. Grows monotonically for the lifetime
-    /// of the process; long-running services may want a periodic eviction
-    /// pass (a follow-up item — same as in the `foundations` integration).
-    pub(crate) metadata: RwLock<HashMap<SpanId, SpanMetadata>>,
+    /// Filled by `CulpertLayer::on_new_span`, marked closed by `on_close`,
+    /// and pruned of closed entries on `TracingSpanContext::on_snapshot`.
+    pub(crate) metadata: RwLock<HashMap<SpanId, TracingSpanEntry>>,
 }
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
